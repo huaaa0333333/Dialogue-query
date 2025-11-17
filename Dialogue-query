@@ -1,0 +1,193 @@
+import json
+from datetime import datetime
+import re
+import os
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext
+
+# -----------------------------------------------------------------
+# 核心邏輯函式 (這部分從舊檔案直接複製過來，完全不需要修改)
+# -----------------------------------------------------------------
+def parse_timestamp(timestamp_str):
+    match = re.search(r'\((.*?)\)', timestamp_str)
+    if match:
+        time_to_parse = match.group(1)
+    else:
+        time_to_parse = timestamp_str
+    processed_str = time_to_parse.replace('上午', 'AM').replace('下午', 'PM')
+    processed_str = re.sub(r'\s星期[一二三四五六日]', '', processed_str)
+    formats_to_try = [
+        '%b %d, %Y %I:%M:%S %p', '%b %d, %Y %I:%M %p',
+        '%Y年%m月%d日 %p%I:%M', '%m 月 %d, %Y %I:%M:%S %p',
+    ]
+    for fmt in formats_to_try:
+        try:
+            return datetime.strptime(processed_str.strip(), fmt)
+        except ValueError:
+            pass
+    return None
+
+def search_logs(data, keyword_str=None, sender=None, year=None, month=None, day=None):
+    not_keywords, or_keywords, and_keywords = [], [], []
+    if keyword_str:
+        temp_str = keyword_str.lower()
+        words, main_words = temp_str.split(), []
+        for word in words:
+            if word.startswith('-') and len(word) > 1:
+                not_keywords.append(word[1:])
+            else:
+                main_words.append(word)
+        remaining_str = " ".join(main_words)
+        if ' or ' in remaining_str:
+            or_keywords = [k.strip() for k in remaining_str.split(' or ') if k.strip()]
+        else:
+            and_keywords = [k for k in remaining_str.split() if k]
+    results = []
+    for record in data:
+        match = True
+        message_lower, sender_lower = record['message'].lower(), record['sender'].lower()
+        if sender and sender.lower() not in sender_lower: match = False
+        if match and not_keywords and any(nk in message_lower for nk in not_keywords): match = False
+        if match and and_keywords and not all(ak in message_lower for ak in and_keywords): match = False
+        if match and or_keywords and not any(ok in message_lower for ok in or_keywords): match = False
+        if match and record['datetime_obj']:
+            if year and record['datetime_obj'].year != year: match = False
+            if month and record['datetime_obj'].month != month: match = False
+            if day and record['datetime_obj'].day != day: match = False
+        elif not record['datetime_obj'] and (year or month or day):
+            match = False
+        if match:
+            results.append(record)
+    return results
+
+# -----------------------------------------------------------------
+# GUI 介面部分 (使用 Tkinter 重寫)
+# -----------------------------------------------------------------
+
+class ChatSearchApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("對話紀錄查詢系統")
+        self.chat_data = None
+
+        # --- 建立框架 ---
+        main_frame = tk.Frame(root, padx=10, pady=10)
+        main_frame.pack(fill=tk.BOTH, expand=True)
+
+        controls_frame = tk.LabelFrame(main_frame, text="查詢條件", padx=10, pady=10)
+        controls_frame.pack(side=tk.LEFT, fill=tk.Y, anchor='n')
+
+        results_frame = tk.LabelFrame(main_frame, text="查詢結果", padx=10, pady=10)
+        results_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+
+        # --- 控制項 ---
+        # 檔案選擇
+        tk.Label(controls_frame, text="1. 選擇檔案:").grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 5))
+        self.filepath_var = tk.StringVar()
+        tk.Entry(controls_frame, textvariable=self.filepath_var, state='readonly', width=30).grid(row=1, column=0, sticky='w')
+        tk.Button(controls_frame, text="瀏覽...", command=self._browse_file).grid(row=1, column=1, sticky='w', padx=(5,0))
+        
+        # 查詢條件
+        tk.Label(controls_frame, text="2. 輸入條件:").grid(row=2, column=0, columnspan=2, sticky='w', pady=(15, 5))
+        
+        tk.Label(controls_frame, text="發話者:").grid(row=3, column=0, sticky='w', pady=2)
+        self.sender_entry = tk.Entry(controls_frame, width=30)
+        self.sender_entry.grid(row=3, column=1, sticky='w', padx=(5,0))
+        
+        tk.Label(controls_frame, text="關鍵字:").grid(row=4, column=0, sticky='w', pady=2)
+        self.keyword_entry = tk.Entry(controls_frame, width=30)
+        self.keyword_entry.grid(row=4, column=1, sticky='w', padx=(5,0))
+        tk.Label(controls_frame, text='語法: AND用空格, OR用"OR", NOT用"-"', font=('Helvetica', 8), fg='grey').grid(row=5, column=1, sticky='w', padx=(5,0))
+
+        tk.Label(controls_frame, text="年份:").grid(row=6, column=0, sticky='w', pady=2)
+        self.year_entry = tk.Entry(controls_frame, width=30)
+        self.year_entry.grid(row=6, column=1, sticky='w', padx=(5,0))
+
+        tk.Label(controls_frame, text="月份:").grid(row=7, column=0, sticky='w', pady=2)
+        self.month_entry = tk.Entry(controls_frame, width=30)
+        self.month_entry.grid(row=7, column=1, sticky='w', padx=(5,0))
+
+        tk.Label(controls_frame, text="日期:").grid(row=8, column=0, sticky='w', pady=2)
+        self.day_entry = tk.Entry(controls_frame, width=30)
+        self.day_entry.grid(row=8, column=1, sticky='w', padx=(5,0))
+
+        # 按鈕
+        button_frame = tk.Frame(controls_frame)
+        button_frame.grid(row=9, column=0, columnspan=2, pady=(15, 0))
+        tk.Button(button_frame, text="執行搜尋", command=self._perform_search).pack(side=tk.LEFT)
+        tk.Button(button_frame, text="清除條件", command=self._clear_fields).pack(side=tk.LEFT, padx=(10, 0))
+
+        # --- 結果顯示 ---
+        self.results_text = scrolledtext.ScrolledText(results_frame, wrap=tk.WORD, width=80, height=25, state='disabled')
+        self.results_text.pack(fill=tk.BOTH, expand=True)
+        self.count_label_var = tk.StringVar()
+        tk.Label(results_frame, textvariable=self.count_label_var).pack(anchor='w')
+
+    def _browse_file(self):
+        file_path = filedialog.askopenfilename(title="請選取 JSON 檔案", filetypes=[("JSON Files", "*.json")])
+        if not file_path:
+            return
+
+        self.filepath_var.set(os.path.basename(file_path))
+        self.root.update_idletasks() # 更新介面
+
+        try:
+            with open(file_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            
+            for record in data:
+                record['datetime_obj'] = parse_timestamp(record['timestamp'])
+            
+            valid_data = [r for r in data if r.get('datetime_obj')]
+            valid_data.sort(key=lambda r: r['datetime_obj'])
+            self.chat_data = valid_data
+            messagebox.showinfo("載入成功", f"成功載入並排序 {len(self.chat_data)} 筆有效紀錄。")
+        except Exception as e:
+            messagebox.showerror("錯誤", f"載入或處理檔案時發生錯誤:\n{e}")
+            self.chat_data = None
+            self.filepath_var.set("")
+
+    def _clear_fields(self):
+        self.sender_entry.delete(0, tk.END)
+        self.keyword_entry.delete(0, tk.END)
+        self.year_entry.delete(0, tk.END)
+        self.month_entry.delete(0, tk.END)
+        self.day_entry.delete(0, tk.END)
+        self.results_text.config(state='normal')
+        self.results_text.delete('1.0', tk.END)
+        self.results_text.config(state='disabled')
+        self.count_label_var.set("")
+
+    def _perform_search(self):
+        if not self.chat_data:
+            messagebox.showwarning("警告", "請先選擇並成功載入一個 JSON 檔案！")
+            return
+        
+        # 獲取條件
+        sender = self.sender_entry.get() or None
+        keyword = self.keyword_entry.get() or None
+        year = int(self.year_entry.get()) if self.year_entry.get().isdigit() else None
+        month = int(self.month_entry.get()) if self.month_entry.get().isdigit() else None
+        day = int(self.day_entry.get()) if self.day_entry.get().isdigit() else None
+
+        # 執行搜尋
+        results = search_logs(self.chat_data, keyword_str=keyword, sender=sender, year=year, month=month, day=day)
+
+        # 顯示結果
+        output_text = ""
+        for record in results:
+            output_text += f"[{record['timestamp']}] {record['sender']}: {record['message']}\n"
+        
+        self.results_text.config(state='normal') # 先設為可編輯才能插入文字
+        self.results_text.delete('1.0', tk.END)
+        self.results_text.insert('1.0', output_text)
+        self.results_text.config(state='disabled') # 設回唯讀
+        self.count_label_var.set(f"共找到 {len(results)} 筆紀錄")
+
+def main():
+    root = tk.Tk()
+    app = ChatSearchApp(root)
+    root.mainloop()
+
+if __name__ == '__main__':
+    main()
